@@ -1,0 +1,11 @@
+/target
+config.toml
+token
+.env
+.env.*
+*.log
+*.key
+*.p12
+*.pfx
+*.pem
+!/src/ca.pem

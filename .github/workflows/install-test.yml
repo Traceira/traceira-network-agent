@@ -1,0 +1,397 @@
+name: install-test
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  shellcheck:
+    name: shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: shellcheck
+        shell: bash
+        run: shellcheck -s sh install/*.sh
+
+  install-linux:
+    name: install-linux
+    runs-on: ubuntu-latest
+    env:
+      CC_x86_64_unknown_linux_musl: musl-gcc
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build
+        shell: bash
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+          rustup toolchain install && rustup target add x86_64-unknown-linux-musl
+          cargo build --release --locked --target x86_64-unknown-linux-musl
+
+      - name: Test release
+        shell: bash
+        run: |
+          PKG="traceira-agent-0.0.0-ci-x86_64-unknown-linux-musl"
+          mkdir -p "staging/$PKG"
+          cp target/x86_64-unknown-linux-musl/release/traceira-agent "staging/$PKG/"
+          cp install/traceira-agent.service "staging/$PKG/"
+          cp install/uninstall.sh "staging/$PKG/"
+          cp LICENSE README.md "staging/$PKG/"
+          chmod +x "staging/$PKG/traceira-agent" "staging/$PKG/uninstall.sh"
+          mkdir -p rel/v0.0.0-ci
+          tar -czf "rel/v0.0.0-ci/$PKG.tar.gz" -C staging "$PKG"
+          rm -rf staging
+
+          openssl ecparam -name prime256v1 -genkey -noout -out "$RUNNER_TEMP/test.key"
+          openssl ec -in "$RUNNER_TEMP/test.key" -pubout -out "$RUNNER_TEMP/test.pub"
+
+          (
+            cd rel/v0.0.0-ci
+            sha256sum "$PKG.tar.gz" > SHA256SUMS
+            openssl dgst -sha256 -sign "$RUNNER_TEMP/test.key" SHA256SUMS | openssl base64 -A > SHA256SUMS.sig
+          )
+
+          sed -e 's|__VERSION__|0.0.0-ci|g' -e 's|__BASE_URL__|http://127.0.0.1:8080|g' install/install.sh | \
+            awk 'FNR==NR { key = key $0 "\n"; next } $0 == "__RELEASE_KEY__" { printf "%s", key; next } { print }' "$RUNNER_TEMP/test.pub" - > rel/install.sh
+
+          printf '%s\n' 'ci-token_0123456789abcdef' > "$RUNNER_TEMP/token"
+
+      - name: Install, refusals, uninstall
+        shell: bash
+        run: |
+          python3 -m http.server 8080 --bind 127.0.0.1 --directory rel &
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/install.sh >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8080/install.sh >/dev/null || { echo "HTTP server failed to start"; exit 1; }
+
+          status=0
+          run_install() {
+            status=0
+            sudo sh rel/install.sh \
+              --agent-id 3f2504e0-4f89-41d3-9a0c-0305e82c3301 \
+              --gateway 127.0.0.1:1 \
+              --allow 10.20.0.0/16,192.168.10.0/24 \
+              --allow-ports 22,8000-8100 \
+              --token-file "$RUNNER_TEMP/token" || status=$?
+          }
+
+          ARCHIVE="rel/v0.0.0-ci/traceira-agent-0.0.0-ci-x86_64-unknown-linux-musl.tar.gz"
+
+          # a. tampered archive
+          cp "$ARCHIVE" "$ARCHIVE.bak"
+          printf 'X' | dd of="$ARCHIVE" bs=1 seek=1000 conv=notrunc
+          run_install
+          [ "$status" -ne 0 ] || { echo "Expected non-zero exit status for tampered archive, got $status"; exit 1; }
+          if [ -e /usr/local/bin/traceira-agent ] || [ -e /etc/traceira-agent ] || [ -e /etc/systemd/system/traceira-agent.service ]; then
+            echo "Files installed despite tampered archive"
+            exit 1
+          fi
+          mv "$ARCHIVE.bak" "$ARCHIVE"
+
+          # b. tampered SHA256SUMS
+          cp rel/v0.0.0-ci/SHA256SUMS rel/v0.0.0-ci/SHA256SUMS.bak
+          sed -e '1s/^0/1/' -e 't' -e '1s/^./0/' rel/v0.0.0-ci/SHA256SUMS.bak > rel/v0.0.0-ci/SHA256SUMS
+          run_install
+          [ "$status" -ne 0 ] || { echo "Expected non-zero exit status for tampered SHA256SUMS, got $status"; exit 1; }
+          if [ -e /usr/local/bin/traceira-agent ] || [ -e /etc/traceira-agent ] || [ -e /etc/systemd/system/traceira-agent.service ]; then
+            echo "Files installed despite tampered SHA256SUMS"
+            exit 1
+          fi
+          mv rel/v0.0.0-ci/SHA256SUMS.bak rel/v0.0.0-ci/SHA256SUMS
+
+          # c. real install
+          run_install
+          [ "$status" -eq 1 ] || { echo "Expected run_install exit status 1, got $status"; exit 1; }
+
+          systemctl is-active traceira-agent || { echo "traceira-agent is not active"; exit 1; }
+          systemctl is-enabled traceira-agent || { echo "traceira-agent is not enabled"; exit 1; }
+
+          dir_stat=$(stat -c '%a %U %G' /etc/traceira-agent)
+          [ "$dir_stat" = "750 root traceira-agent" ] || { echo "Unexpected permissions on /etc/traceira-agent: $dir_stat"; exit 1; }
+
+          token_stat=$(sudo stat -c '%a %U %G' /etc/traceira-agent/token)
+          [ "$token_stat" = "640 root traceira-agent" ] || { echo "Unexpected permissions on /etc/traceira-agent/token: $token_stat"; exit 1; }
+
+          user_passwd=$(getent passwd traceira-agent)
+          echo "$user_passwd" | grep -q 'nologin' || { echo "traceira-agent does not have a nologin shell: $user_passwd"; exit 1; }
+
+          sleep 3
+          journal=$(sudo journalctl -u traceira-agent --no-pager)
+          echo "$journal" | grep -q '"event":"start"' || { echo "Journal missing start event"; exit 1; }
+          echo "$journal" | grep -q '"event":"link_failed"' || { echo "Journal missing link_failed event"; exit 1; }
+          if echo "$journal" | grep -q "ci-token_0123456789abcdef"; then
+            echo "Journal unexpectedly contains token text"
+            exit 1
+          fi
+
+          sudo grep -c ci-token /etc/traceira-agent/config.toml || [ $? -eq 1 ]
+          [ "$(sudo grep -c ci-token /etc/traceira-agent/config.toml || true)" = "0" ] || { echo "Expected 0 occurrences of ci-token in config.toml"; exit 1; }
+
+          # d. uninstall
+          sudo sh install/uninstall.sh
+          if [ -e /usr/local/bin/traceira-agent ]; then
+            echo "/usr/local/bin/traceira-agent still exists after uninstall"
+            exit 1
+          fi
+          if [ -e /etc/systemd/system/traceira-agent.service ]; then
+            echo "/etc/systemd/system/traceira-agent.service still exists after uninstall"
+            exit 1
+          fi
+          if getent passwd traceira-agent >/dev/null; then
+            echo "User traceira-agent still exists after uninstall"
+            exit 1
+          fi
+          if ! sudo test -f /etc/traceira-agent/config.toml; then
+            echo "/etc/traceira-agent/config.toml missing after uninstall"
+            exit 1
+          fi
+
+          sudo sh install/uninstall.sh --purge
+          if [ -e /etc/traceira-agent ]; then
+            echo "/etc/traceira-agent still exists after purge uninstall"
+            exit 1
+          fi
+
+      - name: RHEL family
+        shell: bash
+        run: |
+          trap 'docker rm -f rhel >/dev/null 2>&1 || true' EXIT
+
+          if ! curl -fsS http://127.0.0.1:8080/install.sh >/dev/null 2>&1; then
+            python3 -m http.server 8080 --bind 127.0.0.1 --directory rel &
+            for _ in $(seq 1 30); do
+              if curl -fsS http://127.0.0.1:8080/install.sh >/dev/null 2>&1; then
+                break
+              fi
+              sleep 1
+            done
+          fi
+          curl -fsS http://127.0.0.1:8080/install.sh >/dev/null || { echo "HTTP server failed to start"; exit 1; }
+
+          docker run -d --name rhel --privileged --network host \
+            -v "$PWD/rel:/rel:ro" \
+            -v "$RUNNER_TEMP/token:/token:ro" \
+            registry.access.redhat.com/ubi9/ubi-init:latest
+
+          ready=0
+          for _ in $(seq 1 60); do
+            state=$(docker exec rhel systemctl is-system-running 2>/dev/null || true)
+            if [ "$state" = "running" ] || [ "$state" = "degraded" ]; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          [ "$ready" -eq 1 ] || { echo "Timed out waiting for container systemd (state: $state)"; exit 1; }
+
+          docker exec rhel dnf -y -q install openssl tar shadow-utils util-linux
+
+          rhel_status=0
+          docker exec rhel sh /rel/install.sh \
+            --agent-id 3f2504e0-4f89-41d3-9a0c-0305e82c3301 \
+            --gateway 127.0.0.1:1 \
+            --allow 10.20.0.0/16,192.168.10.0/24 \
+            --token-file /token || rhel_status=$?
+
+          [ "$rhel_status" -eq 1 ] || { echo "Expected container install.sh to exit 1, got $rhel_status"; exit 1; }
+
+          docker exec rhel systemctl is-active traceira-agent || { echo "traceira-agent is not active in container"; exit 1; }
+
+  install-windows:
+    name: install-windows
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build
+        shell: bash
+        run: |
+          rustup toolchain install
+          cargo build --release --locked
+
+      - name: Test release
+        shell: bash
+        run: |
+          PKG="traceira-agent-0.0.0-ci-x86_64-pc-windows-msvc"
+          mkdir -p "pkg/$PKG"
+          cp target/release/traceira-agent.exe "pkg/$PKG/"
+          cp install/uninstall.ps1 "pkg/$PKG/"
+          cp LICENSE README.md "pkg/$PKG/"
+          mkdir -p rel/v0.0.0-ci
+          (
+            cd pkg
+            7z a "../rel/v0.0.0-ci/$PKG.zip" "$PKG"
+          )
+          rm -rf pkg
+
+          openssl ecparam -name prime256v1 -genkey -noout -out "$RUNNER_TEMP/test.key"
+          openssl ec -in "$RUNNER_TEMP/test.key" -pubout -out "$RUNNER_TEMP/test.pub"
+
+          (
+            cd rel/v0.0.0-ci
+            sha256sum "$PKG.zip" > SHA256SUMS
+            openssl dgst -sha256 -sign "$RUNNER_TEMP/test.key" SHA256SUMS | openssl base64 -A > SHA256SUMS.sig
+          )
+
+          sed -e 's|__VERSION__|0.0.0-ci|g' -e 's|__BASE_URL__|http://127.0.0.1:8080|g' install/install.ps1 | \
+            awk 'FNR==NR { key = key $0 "\n"; next } $0 == "__RELEASE_KEY__" { printf "%s", key; next } { print }' "$RUNNER_TEMP/test.pub" - > rel/install.ps1
+
+          printf '%s\n' 'ci-token_0123456789abcdef' > "$RUNNER_TEMP/token"
+
+      - name: Install, refusals, uninstall
+        shell: pwsh
+        run: |
+          $py = Start-Process python -ArgumentList '-m','http.server','8080','--bind','127.0.0.1','--directory','rel' -PassThru
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              try {
+                Invoke-WebRequest http://127.0.0.1:8080/install.ps1 -UseBasicParsing -ErrorAction Stop | Out-Null
+                $ready = $true
+                break
+              } catch {
+                Start-Sleep -Seconds 1
+              }
+            }
+            if (-not $ready) {
+              throw "HTTP server failed to start"
+            }
+
+            # a. tampered zip
+            $zipPath = (Resolve-Path "rel\v0.0.0-ci\traceira-agent-0.0.0-ci-x86_64-pc-windows-msvc.zip").Path
+            Copy-Item $zipPath "$zipPath.bak"
+            $bytes = [IO.File]::ReadAllBytes($zipPath)
+            $bytes[[int]($bytes.Length / 2)] = [byte]($bytes[[int]($bytes.Length / 2)] -bxor 0xFF)
+            [IO.File]::WriteAllBytes($zipPath, $bytes)
+
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File rel\install.ps1 -AgentId 3f2504e0-4f89-41d3-9a0c-0305e82c3301 -Gateway 127.0.0.1:1 -Allow 10.20.0.0/16,192.168.10.0/24 -AllowPorts 22,8000-8100 -TokenFile "$env:RUNNER_TEMP\token"
+            if ($LASTEXITCODE -eq 0) {
+              throw "Expected non-zero exit code for tampered zip, got $LASTEXITCODE"
+            }
+            if (Test-Path 'C:\Program Files\TraceiraAgent') {
+              throw "'C:\Program Files\TraceiraAgent' exists despite tampered zip"
+            }
+            if (Get-Service TraceiraAgent -ErrorAction SilentlyContinue) {
+              throw "Service TraceiraAgent exists despite tampered zip"
+            }
+            Move-Item "$zipPath.bak" $zipPath -Force
+
+            # b. a data folder that another account owns, or a junction, is refused before anything is written
+            $dataDir = 'C:\ProgramData\TraceiraAgent'
+            $null = New-Item -ItemType Directory -Path $dataDir
+            & icacls.exe $dataDir /setowner '*S-1-5-32-545'
+            if ($LASTEXITCODE -ne 0) {
+              throw "icacls /setowner failed with exit code $LASTEXITCODE"
+            }
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File rel\install.ps1 -AgentId 3f2504e0-4f89-41d3-9a0c-0305e82c3301 -Gateway 127.0.0.1:1 -Allow 10.20.0.0/16,192.168.10.0/24 -AllowPorts 22,8000-8100 -TokenFile "$env:RUNNER_TEMP\token"
+            if ($LASTEXITCODE -eq 0) {
+              throw "Expected non-zero exit code for a data folder owned by Users"
+            }
+            if ((Test-Path 'C:\Program Files\TraceiraAgent') -or (Get-Service TraceiraAgent -ErrorAction SilentlyContinue)) {
+              throw "Installed despite a data folder owned by Users"
+            }
+            Remove-Item -Path $dataDir -Recurse -Force
+
+            $target = Join-Path $env:RUNNER_TEMP 'junction-target'
+            $null = New-Item -ItemType Directory -Path $target
+            $null = New-Item -ItemType Junction -Path $dataDir -Target $target
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File rel\install.ps1 -AgentId 3f2504e0-4f89-41d3-9a0c-0305e82c3301 -Gateway 127.0.0.1:1 -Allow 10.20.0.0/16,192.168.10.0/24 -AllowPorts 22,8000-8100 -TokenFile "$env:RUNNER_TEMP\token"
+            if ($LASTEXITCODE -eq 0) {
+              throw "Expected non-zero exit code for a junction as the data folder"
+            }
+            if ((Test-Path 'C:\Program Files\TraceiraAgent') -or (Get-ChildItem -Force $target)) {
+              throw "Installed or wrote through a junction as the data folder"
+            }
+            [IO.Directory]::Delete($dataDir)
+
+            # c. real install
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File rel\install.ps1 -AgentId 3f2504e0-4f89-41d3-9a0c-0305e82c3301 -Gateway 127.0.0.1:1 -Allow 10.20.0.0/16,192.168.10.0/24 -AllowPorts 22,8000-8100 -TokenFile "$env:RUNNER_TEMP\token"
+            if ($LASTEXITCODE -ne 1) {
+              throw "Expected exit code 1 for real install, got $LASTEXITCODE"
+            }
+
+            $svc = Get-Service TraceiraAgent -ErrorAction SilentlyContinue
+            if (-not $svc) {
+              throw "Service TraceiraAgent not found"
+            }
+            if ($svc.Status -ne 'Running') {
+              throw "Expected service status Running, got $($svc.Status)"
+            }
+            if ($svc.StartType -ne 'Automatic') {
+              throw "Expected service StartType Automatic, got $($svc.StartType)"
+            }
+
+            Start-Sleep -Seconds 3
+
+            $logPath = 'C:\ProgramData\TraceiraAgent\logs\agent.log'
+            if (-not (Test-Path $logPath)) {
+              throw "Log file $logPath does not exist"
+            }
+            $logContent = Get-Content -Raw $logPath
+            if (-not $logContent.Contains('"event":"start"')) {
+              throw "Log file does not contain '`"event`":`"start`"'"
+            }
+            if ($logContent.Contains('ci-token_0123456789abcdef')) {
+              throw "Log file unexpectedly contains token text"
+            }
+
+            $tokenAccess = (Get-Acl C:\ProgramData\TraceiraAgent\token).Access
+            $tokenAccess | Format-Table -AutoSize | Out-String | Write-Host
+            $identities = $tokenAccess | ForEach-Object { $_.IdentityReference.Value }
+            foreach ($id in $identities) {
+              if ($id -notlike '*Administrators*' -and $id -notlike '*SYSTEM*' -and $id -notlike '*NT SERVICE\TraceiraAgent*') {
+                throw "Unexpected ACL identity: $id"
+              }
+            }
+            if (-not ($identities -like '*Administrators*') -or -not ($identities -like '*SYSTEM*') -or -not ($identities -like '*NT SERVICE\TraceiraAgent*')) {
+              throw "Token ACL missing expected identities: $($identities -join ', ')"
+            }
+
+            # d. uninstall
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File install\uninstall.ps1
+            if (Get-Service TraceiraAgent -ErrorAction SilentlyContinue) {
+              throw "Service TraceiraAgent still exists after uninstall"
+            }
+            if (Test-Path 'C:\Program Files\TraceiraAgent') {
+              throw "'C:\Program Files\TraceiraAgent' still exists after uninstall"
+            }
+            if (-not (Test-Path 'C:\ProgramData\TraceiraAgent\config.toml')) {
+              throw "'C:\ProgramData\TraceiraAgent\config.toml' missing after uninstall"
+            }
+
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File install\uninstall.ps1 -Purge
+            if (Test-Path 'C:\ProgramData\TraceiraAgent') {
+              throw "'C:\ProgramData\TraceiraAgent' still exists after purge uninstall"
+            }
+          } finally {
+            if ($py -and -not $py.HasExited) {
+              Stop-Process -Id $py.Id -Force -ErrorAction SilentlyContinue
+            }
+          }
